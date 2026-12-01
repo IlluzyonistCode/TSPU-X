@@ -93,6 +93,13 @@ struct Config {
     // all outbound connections are tunnelled through it.
     std::string upstream_socks5_host;
     int         upstream_socks5_port = 11111;
+    // Optional: pass the LAN client's IP to the upstream SOCKS5 proxy as the
+    // RFC 1929 username, so the proxy can pick a per-client route.
+    // 0 = disabled (default): behaviour is exactly as before.
+    // If the proxy refuses the authentication, the connection falls back to
+    // the plain upstream_socks5_port.
+    int         upstream_socks5_auth_port = 0;
+    std::string upstream_socks5_auth_pass = "tspu-x";
 };
 
 Config g_cfg;
@@ -642,61 +649,121 @@ static void relay(int a, int b) {
     }
 }
 
+// Opens a SOCKS5 tunnel to host:port through the upstream proxy that listens
+// on upstream_port. If auth_user is not empty, authenticates with RFC 1929
+// (username = auth_user, password = g_cfg.upstream_socks5_auth_pass).
+// *auth_failed is set only when the client's identity could not be
+// established (nothing listens on the port, or the proxy refused the login),
+// so the caller can tell that apart from a failed CONNECT.
+static int socks5_open(const std::string& host, uint16_t port, int upstream_port,
+                       const std::string& auth_user, bool* auth_failed) {
+    struct timeval tv{5, 0};
+    if (auth_failed) *auth_failed = false;
+
+    // ── Connect to upstream SOCKS5 ──────────────────────────────────────
+    struct addrinfo hints{}, *res;
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    std::string port_str = std::to_string(upstream_port);
+    if (getaddrinfo(g_cfg.upstream_socks5_host.c_str(), port_str.c_str(), &hints, &res) != 0) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { freeaddrinfo(res); return -1; }
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
+        close(fd); freeaddrinfo(res);
+        // Nothing listens on the identity port: let the caller fall back.
+        if (!auth_user.empty() && auth_failed) *auth_failed = true;
+        return -1;
+    }
+    freeaddrinfo(res);
+
+    // ── SOCKS5 greeting: no-auth, or username/password when identifying ──
+    const bool with_auth = !auth_user.empty();
+    const uint8_t method = with_auth ? 0x02 : 0x00;
+    uint8_t greeting[3] = {0x05, 0x01, method};
+    if (send(fd, greeting, 3, MSG_NOSIGNAL) != 3) { close(fd); return -1; }
+    uint8_t srv_choice[2];
+    if (recv(fd, srv_choice, 2, MSG_WAITALL) != 2 ||
+        srv_choice[0] != 0x05 || srv_choice[1] != method) {
+        if (with_auth) {
+            if (auth_failed) *auth_failed = true;
+            g_log->debug("upstream SOCKS5 did not accept username/password method");
+        } else {
+            g_log->warn("upstream SOCKS5 rejected no-auth method");
+        }
+        close(fd); return -1;
+    }
+
+    // ── RFC 1929 username/password sub-negotiation ──────────────────────
+    if (with_auth) {
+        const std::string& pass = g_cfg.upstream_socks5_auth_pass;
+        if (auth_user.size() > 255 || pass.size() > 255) { close(fd); return -1; }
+        std::vector<uint8_t> auth;
+        auth.reserve(3 + auth_user.size() + pass.size());
+        auth.push_back(0x01);
+        auth.push_back(static_cast<uint8_t>(auth_user.size()));
+        auth.insert(auth.end(), auth_user.begin(), auth_user.end());
+        auth.push_back(static_cast<uint8_t>(pass.size()));
+        auth.insert(auth.end(), pass.begin(), pass.end());
+        if (send(fd, auth.data(), auth.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(auth.size())) {
+            close(fd); return -1;
+        }
+        uint8_t auth_resp[2];
+        if (recv(fd, auth_resp, 2, MSG_WAITALL) != 2 || auth_resp[1] != 0x00) {
+            if (auth_failed) *auth_failed = true;
+            g_log->debug("upstream SOCKS5 refused username/password for client {}", auth_user);
+            close(fd); return -1;
+        }
+    }
+
+    // ── SOCKS5 CONNECT request (domain name) ────────────────────────────
+    uint8_t dlen = static_cast<uint8_t>(host.size());
+    std::vector<uint8_t> req;
+    req.reserve(7 + dlen);
+    req.insert(req.end(), {0x05, 0x01, 0x00, 0x03, dlen});
+    req.insert(req.end(), host.begin(), host.end());
+    req.push_back(static_cast<uint8_t>(port >> 8));
+    req.push_back(static_cast<uint8_t>(port & 0xFF));
+    if (send(fd, req.data(), req.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(req.size())) {
+        close(fd); return -1;
+    }
+
+    // ── SOCKS5 response ──────────────────────────────────────────────────
+    uint8_t resp[10];
+    ssize_t rn = recv(fd, resp, sizeof(resp), 0);
+    if (rn < 10 || resp[0] != 0x05 || resp[1] != 0x00) {
+        g_log->warn("upstream SOCKS5 CONNECT failed, rep={}", rn > 1 ? resp[1] : 0xFF);
+        close(fd); return -1;
+    }
+
+    g_log->info("upstream SOCKS5 tunnel: {}:{} via {}:{}",
+                host, port, g_cfg.upstream_socks5_host, upstream_port);
+    return fd;
+}
+
 // Connect to remote host:port, return fd or -1
 // If g_cfg.upstream_socks5_host is set, tunnels through that SOCKS5 proxy.
-static int connect_remote(const std::string& host, uint16_t port) {
+// client_ip (optional): LAN client the connection belongs to. It is sent to
+// the upstream proxy as the username only if upstream_socks5_auth_port is set.
+static int connect_remote(const std::string& host, uint16_t port,
+                          const std::string& client_ip = "") {
     struct timeval tv{5, 0};
 
     if (!g_cfg.upstream_socks5_host.empty()) {
-        // ── Connect to upstream SOCKS5 ──────────────────────────────────────
-        struct addrinfo hints{}, *res;
-        hints.ai_family   = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        std::string port_str = std::to_string(g_cfg.upstream_socks5_port);
-        if (getaddrinfo(g_cfg.upstream_socks5_host.c_str(), port_str.c_str(), &hints, &res) != 0) return -1;
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) { freeaddrinfo(res); return -1; }
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
-            close(fd); freeaddrinfo(res); return -1;
+        if (g_cfg.upstream_socks5_auth_port > 0 && !client_ip.empty()) {
+            bool auth_failed = false;
+            int fd = socks5_open(host, port, g_cfg.upstream_socks5_auth_port,
+                                 client_ip, &auth_failed);
+            if (fd >= 0) return fd;
+            // Fall back to the plain port ONLY when the identity could not be
+            // established (port closed or login refused). Any other failure
+            // (e.g. the client's chosen exit is down)
+            // stays a failure: otherwise the traffic would silently leave through
+            // the default route instead of the client's own one.
+            if (!auth_failed) return -1;
         }
-        freeaddrinfo(res);
-
-        // ── SOCKS5 greeting (no-auth) ────────────────────────────────────────
-        uint8_t greeting[3] = {0x05, 0x01, 0x00};
-        if (send(fd, greeting, 3, MSG_NOSIGNAL) != 3) { close(fd); return -1; }
-        uint8_t srv_choice[2];
-        if (recv(fd, srv_choice, 2, MSG_WAITALL) != 2 ||
-            srv_choice[0] != 0x05 || srv_choice[1] != 0x00) {
-            g_log->warn("upstream SOCKS5 rejected no-auth method");
-            close(fd); return -1;
-        }
-
-        // ── SOCKS5 CONNECT request (domain name) ────────────────────────────
-        uint8_t dlen = static_cast<uint8_t>(host.size());
-        std::vector<uint8_t> req;
-        req.reserve(7 + dlen);
-        req.insert(req.end(), {0x05, 0x01, 0x00, 0x03, dlen});
-        req.insert(req.end(), host.begin(), host.end());
-        req.push_back(static_cast<uint8_t>(port >> 8));
-        req.push_back(static_cast<uint8_t>(port & 0xFF));
-        if (send(fd, req.data(), req.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(req.size())) {
-            close(fd); return -1;
-        }
-
-        // ── SOCKS5 response ──────────────────────────────────────────────────
-        uint8_t resp[10];
-        ssize_t rn = recv(fd, resp, sizeof(resp), 0);
-        if (rn < 10 || resp[0] != 0x05 || resp[1] != 0x00) {
-            g_log->warn("upstream SOCKS5 CONNECT failed, rep={}", rn > 1 ? resp[1] : 0xFF);
-            close(fd); return -1;
-        }
-
-        g_log->info("upstream SOCKS5 tunnel: {}:{} via {}:{}",
-                    host, port,
-                    g_cfg.upstream_socks5_host, g_cfg.upstream_socks5_port);
-        return fd;
+        return socks5_open(host, port, g_cfg.upstream_socks5_port, "", nullptr);
     }
 
     // ── Direct connect (no upstream proxy) ──────────────────────────────────
@@ -871,8 +938,8 @@ static void handle_tproxy_client(int cfd, const std::string& peer_ip) {
 
     int delay_ms = get_throttle_ms(peer_ip, observed_domain);
 
-    // Connect upstream
-    int rfd = connect_remote(dest_host, dest_port);
+    // Connect upstream (peer_ip identifies the LAN client for per-client routing)
+    int rfd = connect_remote(dest_host, dest_port, peer_ip);
     if (rfd < 0) { close(cfd); return; }
 
     // For HTTPS: peek TLS ClientHello to extract SNI
@@ -1028,6 +1095,7 @@ int main(int argc, char* argv[]) {
         else if (a == "--tproxy-port"          && i+1<argc) g_cfg.tproxy_port          = std::stoi(argv[++i]);
         else if (a == "--upstream-socks5"      && i+1<argc) g_cfg.upstream_socks5_host = argv[++i];
         else if (a == "--upstream-socks5-port" && i+1<argc) g_cfg.upstream_socks5_port = std::stoi(argv[++i]);
+        else if (a == "--upstream-socks5-auth-port" && i+1<argc) g_cfg.upstream_socks5_auth_port = std::stoi(argv[++i]);
         else if (a == "--cmd-port"     && i+1<argc) g_cfg.cmd_port       = std::stoi(argv[++i]);
         else if (a == "--health-port"  && i+1<argc) g_cfg.health_port    = std::stoi(argv[++i]);
         else if (a == "--verbose" || a == "-v")      g_cfg.verbose        = true;
@@ -1044,6 +1112,11 @@ int main(int argc, char* argv[]) {
     }
     if (const char* env_port = std::getenv("UPSTREAM_SOCKS5_PORT"))
         if (env_port[0]) g_cfg.upstream_socks5_port = std::stoi(env_port);
+    if (g_cfg.upstream_socks5_auth_port == 0)
+        if (const char* env_auth_port = std::getenv("UPSTREAM_SOCKS5_AUTH_PORT"))
+            if (env_auth_port[0]) g_cfg.upstream_socks5_auth_port = std::stoi(env_auth_port);
+    if (const char* env_auth_pass = std::getenv("UPSTREAM_SOCKS5_AUTH_PASS"))
+        if (env_auth_pass[0]) g_cfg.upstream_socks5_auth_pass = env_auth_pass;
 
     g_log->info("Starting TSPU X sniffer, mode={}, elixir={}:{}",
                 g_cfg.mode == Mode::Proxy ? "proxy" : g_cfg.mode == Mode::TProxy ? "tproxy" : "sniffer",
